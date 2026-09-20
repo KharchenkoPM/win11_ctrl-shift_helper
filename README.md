@@ -8,6 +8,22 @@ fast typing.
 The application has no network code, records no ordinary keystrokes, uses no
 third-party runtime, and builds into a single native `.exe`.
 
+## Why this exists
+
+Some Windows 11 users report that the built-in modifier-only input-language
+shortcuts, especially `Ctrl+Shift` and `Alt+Shift`, may fail during fast typing:
+the layout does not change, or briefly changes and returns to the previous one.
+The reports point to timing around modifier-key release rather than to lost
+physical key events. `Win+Space` often remains reliable in the same setup.
+
+Microsoft has not published a dedicated KB article that confirms a root cause
+or a permanent fix. This helper is a local workaround: it handles the selected
+shortcut when the second modifier is pressed, before Windows processes the
+release sequence.
+
+- [Microsoft Q&A: Ctrl+Shift changes language once in 2–5 tries](https://learn.microsoft.com/en-us/answers/questions/4068319/ctrl-shift-changes-language-once-in-2-5-tries)
+- [Microsoft Tech Community: language switch hotkeys do not always work or work slowly](https://techcommunity.microsoft.com/discussions/windows11/windows-11-language-switch-hot-keys-dont-always-work-or-work-slowly-/4105408)
+
 ## Quick start
 
 Open PowerShell in the cloned repository and run:
