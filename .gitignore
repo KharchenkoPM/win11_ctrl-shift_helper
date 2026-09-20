@@ -1,0 +1,18 @@
+# Native build artifacts
+bin/
+__pycache__/
+*.obj
+*.pdb
+*.ilk
+*.exe
+
+# Runtime diagnostics
+*.log
+
+# Editor state
+.vscode/
+.idea/
+.vs/
+
+# Local agent state
+.agent/
