@@ -8,6 +8,19 @@ fast typing.
 The application has no network code, records no ordinary keystrokes, uses no
 third-party runtime, and builds into a single native `.exe`.
 
+## Quick start
+
+Open PowerShell in the cloned repository and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Autostart
+```
+
+The first command builds the native executable. The second command installs it
+for the current user, starts it immediately, and adds it to autostart. No
+administrator privileges are required.
+
 ## System shortcut detection
 
 On every startup, the helper reads the input-language shortcut selected in
