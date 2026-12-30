@@ -35,7 +35,7 @@ if ($Configuration -eq 'Debug') {
 }
 
 $command = @"
-call "$vsDevCmd" -arch=x64 -host_arch=x64 >nul && cl.exe /nologo $compileOptions /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /Fo"$objectFile" /Fe"$executable" "$sourceFile" user32.lib shell32.lib advapi32.lib /link /SUBSYSTEM:WINDOWS
+call "$vsDevCmd" -arch=x64 -host_arch=x64 >nul && cl.exe /nologo $compileOptions /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /Fo"$objectFile" /Fe"$executable" "$sourceFile" user32.lib shell32.lib advapi32.lib imm32.lib /link /SUBSYSTEM:WINDOWS
 "@
 
 cmd.exe /d /s /c $command

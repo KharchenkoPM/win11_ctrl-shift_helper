@@ -65,6 +65,8 @@ $legacyStartupShortcut = Join-Path $startupDirectory "$applicationName.lnk"
 Get-Process -Name $applicationName -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.Path -eq $installedExecutable) {
         Stop-Process -Id $_.Id -Force
+        # The executable stays locked until the process is gone.
+        $_.WaitForExit(5000) | Out-Null
     }
 }
 
@@ -90,13 +92,13 @@ if (Test-Path -LiteralPath $sourceReadme) {
 if (Test-Path -LiteralPath $sourceLicense) {
     Copy-Item -LiteralPath $sourceLicense -Destination (Join-Path $installDirectory 'LICENSE') -Force
 }
-Set-Content -LiteralPath $markerFile -Value 'WinLayoutHotkeyHelper 1.0.0' -Encoding ascii
+Set-Content -LiteralPath $markerFile -Value 'WinLayoutHotkeyHelper 1.1.0' -Encoding ascii
 
 $uninstallRegistryPath = "Registry::HKEY_USERS\$($interactiveUser.Sid)\Software\Microsoft\Windows\CurrentVersion\Uninstall\$applicationName"
 $uninstallCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $installedUninstaller + '"'
 New-Item -Path $uninstallRegistryPath -Force | Out-Null
 New-ItemProperty -Path $uninstallRegistryPath -Name 'DisplayName' -Value $applicationName -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $uninstallRegistryPath -Name 'DisplayVersion' -Value '1.0.0' -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallRegistryPath -Name 'DisplayVersion' -Value '1.1.0' -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallRegistryPath -Name 'Publisher' -Value 'KharchenkoPM' -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallRegistryPath -Name 'DisplayIcon' -Value $installedExecutable -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallRegistryPath -Name 'InstallLocation' -Value $installDirectory -PropertyType String -Force | Out-Null
@@ -118,7 +120,7 @@ Remove-Item -LiteralPath $legacyStartupShortcut -Force -ErrorAction SilentlyCont
 if (-not $NoStart) {
     Start-Process `
         -FilePath $installedExecutable `
-        -ArgumentList @('--log', $logFile) `
+        -ArgumentList ('--log "{0}"' -f $logFile) `
         -WorkingDirectory $installDirectory `
         -WindowStyle Hidden
 }

@@ -1,20 +1,30 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <imm.h>
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
 
 constexpr int kLowLevelKeyboardHook = WH_KEYBOARD_LL;
 constexpr UINT kInputLanguageChangeRequest = WM_INPUTLANGCHANGEREQUEST;
-constexpr DWORD kHookTimeoutMs = 75;
+constexpr UINT kSwitchMessage = WM_APP + 1;
+constexpr UINT kHookRefreshFailedMessage = WM_APP + 2;
+constexpr UINT kMaskMessage = WM_APP + 3;
+constexpr UINT kHookRefreshMs = 10'000;
+// An unassigned virtual key. Windows drops its own pending layout toggle when it
+// sees one, so the layout is not switched a second time.
+constexpr WORD kMaskKey = 0xE8;
+constexpr wchar_t kVersion[] = L"1.1.0";
 constexpr wchar_t kToggleRegistryPath[] = L"Keyboard Layout\\Toggle";
 
 constexpr DWORD kLeftShift = VK_LSHIFT;
@@ -153,7 +163,8 @@ SystemShortcut DetectSystemShortcut() {
     if (const auto value = ReadToggleRegistryValue(L"Hotkey")) {
         return InterpretShortcut(L"Hotkey", *value);
     }
-    return {ShortcutKind::Unsupported, L"Language Hotkey", L"missing"};
+    // Nothing is stored until the user changes the setting; Left Alt+Shift applies.
+    return {ShortcutKind::LeftAltShift, L"Language Hotkey", L"not set, Windows default"};
 }
 
 bool IsSupported(ShortcutKind shortcut) {
@@ -239,6 +250,25 @@ std::wstring HklText(HKL layout) {
     return buffer;
 }
 
+bool IsKeyDown(DWORD key) {
+    return (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+}
+
+void SendMaskKey() {
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = kMaskKey;
+    inputs[1] = inputs[0];
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(static_cast<UINT>(std::size(inputs)), inputs, sizeof(INPUT));
+}
+
+std::wstring WindowClass(HWND window) {
+    wchar_t buffer[128]{};
+    GetClassNameW(window, buffer, static_cast<int>(std::size(buffer)));
+    return buffer;
+}
+
 std::filesystem::path ExecutableDirectory() {
     std::vector<wchar_t> path(32768);
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -279,8 +309,9 @@ public:
         : options_(std::move(options)), logger_(options_.log_file) {}
 
     ~LayoutSwitcher() {
-        if (hook_ != nullptr) {
-            UnhookWindowsHookEx(hook_);
+        if (hook_thread_.joinable()) {
+            PostThreadMessageW(GetThreadId(hook_thread_.native_handle()), WM_QUIT, 0, 0);
+            hook_thread_.join();
         }
         if (instance_mutex_ != nullptr) {
             CloseHandle(instance_mutex_);
@@ -299,6 +330,7 @@ public:
             return 0;
         }
 
+        logger_.Write(L"WinLayoutHotkeyHelper " + std::wstring(kVersion) + L" starting.");
         system_shortcut_ = DetectSystemShortcut();
         logger_.Write(
             L"System input-language hotkey: " + std::wstring(ShortcutName(system_shortcut_.kind)) +
@@ -313,14 +345,18 @@ public:
             return 0;
         }
 
+        PreferResponsiveScheduling();
+
+        // The queue must exist before the hook thread can post to it.
+        MSG message{};
+        PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+        worker_thread_id_ = GetCurrentThreadId();
         instance_ = this;
-        hook_ = SetWindowsHookExW(
-            kLowLevelKeyboardHook,
-            KeyboardHook,
-            GetModuleHandleW(nullptr),
-            0
-        );
-        if (hook_ == nullptr) {
+
+        std::promise<bool> installed;
+        std::future<bool> installation = installed.get_future();
+        hook_thread_ = std::thread(&LayoutSwitcher::RunHookThread, this, std::move(installed));
+        if (!installation.get()) {
             logger_.Write(L"Unable to install the low-level keyboard hook.");
             return 1;
         }
@@ -330,10 +366,18 @@ public:
             logger_.Write(L"Dry-run mode: layouts will not be changed.");
         }
 
-        MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+            if (message.message == kSwitchMessage) {
+                SwitchNextLayout(
+                    static_cast<DWORD>(message.wParam),
+                    static_cast<DWORD>(message.lParam),
+                    GetTickCount() - message.time
+                );
+            } else if (message.message == kHookRefreshFailedMessage) {
+                logger_.Write(
+                    L"Unable to refresh the keyboard hook, error " + std::to_wstring(message.wParam) + L"."
+                );
+            }
         }
         return 0;
     }
@@ -341,50 +385,130 @@ public:
 private:
     static inline LayoutSwitcher* instance_ = nullptr;
 
-    static LRESULT CALLBACK KeyboardHook(int code, WPARAM w_param, LPARAM l_param) {
-        if (instance_ == nullptr || code < 0) {
-            return CallNextHookEx(nullptr, code, w_param, l_param);
+    void PreferResponsiveScheduling() const {
+        if (!SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+            logger_.Write(L"Unable to raise the process priority.");
         }
-        return instance_->OnKeyboardEvent(w_param, l_param);
+
+        // Windows may slow down windowless background processes (EcoQoS).
+        PROCESS_POWER_THROTTLING_STATE throttling{};
+        throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        throttling.StateMask = 0;
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &throttling,
+            sizeof(throttling)
+        );
     }
 
-    LRESULT OnKeyboardEvent(WPARAM w_param, LPARAM l_param) {
-        const auto* event = reinterpret_cast<const KBDLLHOOKSTRUCT*>(l_param);
-        const DWORD key = event->vkCode;
+    HHOOK InstallHook() const {
+        return SetWindowsHookExW(kLowLevelKeyboardHook, KeyboardHook, GetModuleHandleW(nullptr), 0);
+    }
+
+    // This thread only serves the hook. Anything that can block (other processes,
+    // the disk) belongs to the main thread, otherwise Windows gives up waiting.
+    void RunHookThread(std::promise<bool> installed) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+        MSG message{};
+        PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+        HHOOK hook = InstallHook();
+        installed.set_value(hook != nullptr);
+        if (hook == nullptr) {
+            return;
+        }
+
+        // Windows silently removes a hook that timed out, so renew it regularly.
+        SetTimer(nullptr, 0, kHookRefreshMs, nullptr);
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (message.message == kMaskMessage) {
+                MaskWindowsToggle(static_cast<DWORD>(message.wParam));
+                continue;
+            }
+            if (message.message != WM_TIMER) {
+                continue;
+            }
+            const HHOOK fresh = InstallHook();
+            if (fresh == nullptr) {
+                PostThreadMessageW(worker_thread_id_, kHookRefreshFailedMessage, GetLastError(), 0);
+                continue;
+            }
+            UnhookWindowsHookEx(hook);
+            hook = fresh;
+        }
+        Disarm();
+        UnhookWindowsHookEx(hook);
+    }
+
+    static LRESULT CALLBACK KeyboardHook(int code, WPARAM w_param, LPARAM l_param) {
+        if (instance_ != nullptr && code >= 0) {
+            instance_->OnKeyboardEvent(w_param, *reinterpret_cast<const KBDLLHOOKSTRUCT*>(l_param));
+        }
+        return CallNextHookEx(nullptr, code, w_param, l_param);
+    }
+
+    static LRESULT CALLBACK MouseHook(int code, WPARAM w_param, LPARAM l_param) {
+        // Ctrl+Shift+click and Ctrl+Shift+wheel are shortcuts too.
+        if (instance_ != nullptr && code >= 0 && w_param != WM_MOUSEMOVE) {
+            instance_->Disarm();
+        }
+        return CallNextHookEx(nullptr, code, w_param, l_param);
+    }
+
+    // The helper only watches: every key reaches Windows and the application, so
+    // Ctrl+Shift+V, Ctrl+Shift+Esc and the like keep working. The layout changes
+    // when the chord is released with nothing else pressed in between.
+    void OnKeyboardEvent(WPARAM w_param, const KBDLLHOOKSTRUCT& event) {
+        if ((event.flags & LLKHF_INJECTED) != 0) {
+            return;
+        }
+
+        const DWORD key = event.vkCode;
         const bool is_key_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
-        const bool is_key_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
 
-        if (!IsRelevantKey(key) || (event->flags & LLKHF_INJECTED) != 0) {
-            return CallNextHookEx(hook_, 0, w_param, l_param);
+        if (!IsRelevantKey(key)) {
+            if (is_key_down) {
+                Disarm();
+            }
+            return;
         }
 
+        // Windows updates the key state after the hooks have run, so key_down_
+        // still describes the moment before this event.
+        const std::optional<DWORD> partner = HeldPartner(key);
         if (is_key_down) {
-            if (down_.empty()) {
-                first_key_ = key;
+            if (partner.has_value() && !key_down_(key) && !HasOtherModifier()) {
+                Arm(*partner, key);
             }
-            AddKey(key);
-
-            if (swallowed_key_.has_value() && swallowed_key_ == key) {
-                return 1;
+            // Auto-repeat included.
+            if (armed_) {
+                PostThreadMessageW(GetCurrentThreadId(), kMaskMessage, key, 0);
             }
-
-            if (HasPrimaryModifier() && HasShift() && !chord_active_) {
-                chord_active_ = true;
-                swallowed_key_ = key;
-                SwitchNextLayout();
-                return 1;
-            }
-        } else if (is_key_up) {
-            const bool swallow = swallowed_key_.has_value() && swallowed_key_ == key;
-            RemoveKey(key);
-            ResetChordState();
-            if (swallow) {
-                swallowed_key_.reset();
-                return 1;
+        } else if (armed_) {
+            Disarm();
+            // No partner means its release was lost (lock screen, UAC prompt).
+            if (partner.has_value()) {
+                PostThreadMessageW(
+                    worker_thread_id_,
+                    kSwitchMessage,
+                    first_key_,
+                    static_cast<LPARAM>(second_key_)
+                );
             }
         }
+    }
 
-        return CallNextHookEx(hook_, 0, w_param, l_param);
+    // Windows has to see the key that completed the chord before the mask key,
+    // otherwise its own toggle stays pending. Input sent from inside the hook
+    // arrives first, so this runs on the hook thread after the hook returned.
+    void MaskWindowsToggle(DWORD key) const {
+        // The key state changes once the event has passed all the hooks.
+        for (int attempt = 0; attempt < 5 && !key_down_(key); ++attempt) {
+            Sleep(1);
+        }
+        mask_windows_toggle_();
     }
 
     bool IsPrimaryModifier(DWORD key) const {
@@ -398,34 +522,42 @@ private:
         return IsPrimaryModifier(key) || IsShift(key);
     }
 
-    void AddKey(DWORD key) {
-        if (std::find(down_.begin(), down_.end(), key) == down_.end()) {
-            down_.push_back(key);
+    // The held key that would complete the chord with this one.
+    std::optional<DWORD> HeldPartner(DWORD key) const {
+        for (const DWORD other : {kLeftControl, kRightControl, kLeftAlt, kLeftShift, kRightShift}) {
+            if (IsRelevantKey(other) && IsShift(other) != IsShift(key) && key_down_(other)) {
+                return other;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Win, Alt or AltGr held next to Ctrl+Shift make it a different shortcut.
+    bool HasOtherModifier() const {
+        for (const DWORD key :
+             {DWORD{VK_LWIN}, DWORD{VK_RWIN}, kLeftAlt, kRightAlt, kLeftControl, kRightControl}) {
+            if (!IsPrimaryModifier(key) && key_down_(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Arm(DWORD first_key, DWORD second_key) {
+        armed_ = true;
+        first_key_ = first_key;
+        second_key_ = second_key;
+        // The mouse is watched only while the chord is held.
+        if (mouse_hook_ == nullptr) {
+            mouse_hook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, GetModuleHandleW(nullptr), 0);
         }
     }
 
-    void RemoveKey(DWORD key) {
-        down_.erase(std::remove(down_.begin(), down_.end(), key), down_.end());
-    }
-
-    bool HasPrimaryModifier() const {
-        return std::any_of(
-            down_.begin(),
-            down_.end(),
-            [this](DWORD key) { return IsPrimaryModifier(key); }
-        );
-    }
-
-    bool HasShift() const {
-        return std::any_of(down_.begin(), down_.end(), IsShift);
-    }
-
-    void ResetChordState() {
-        if (!HasPrimaryModifier() || !HasShift()) {
-            chord_active_ = false;
-        }
-        if (down_.empty()) {
-            first_key_.reset();
+    void Disarm() {
+        armed_ = false;
+        if (mouse_hook_ != nullptr) {
+            UnhookWindowsHookEx(mouse_hook_);
+            mouse_hook_ = nullptr;
         }
     }
 
@@ -441,49 +573,62 @@ private:
         return layouts;
     }
 
-    bool RequestLayout(HWND window, HKL layout) const {
-        DWORD_PTR result = 0;
-        return SendMessageTimeoutW(
-                   window,
-                   kInputLanguageChangeRequest,
-                   0,
-                   reinterpret_cast<LPARAM>(layout),
-                   SMTO_ABORTIFHUNG,
-                   kHookTimeoutMs,
-                   &result
-               ) != 0;
+    // The window with keyboard focus can live on another thread than the
+    // top-level window (Store apps, hosted controls).
+    static HWND FocusedWindow(HWND foreground) {
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        const DWORD thread_id = GetWindowThreadProcessId(foreground, nullptr);
+        if (thread_id != 0 && GetGUIThreadInfo(thread_id, &info) && info.hwndFocus != nullptr) {
+            return info.hwndFocus;
+        }
+        return foreground;
+    }
+
+    static HKL CurrentLayout(HWND window) {
+        const HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(window, nullptr));
+        if (layout != nullptr) {
+            return layout;
+        }
+        // Classic console windows report no layout; their IME window does.
+        const HWND ime = ImmGetDefaultIMEWnd(window);
+        return ime == nullptr ? nullptr : GetKeyboardLayout(GetWindowThreadProcessId(ime, nullptr));
     }
 
     bool SendWinSpace() const {
-        INPUT inputs[4]{};
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].ki.wVk = VK_LWIN;
-        inputs[1].type = INPUT_KEYBOARD;
-        inputs[1].ki.wVk = VK_SPACE;
-        inputs[2].type = INPUT_KEYBOARD;
-        inputs[2].ki.wVk = VK_SPACE;
-        inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-        inputs[3].type = INPUT_KEYBOARD;
-        inputs[3].ki.wVk = VK_LWIN;
-        inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        std::vector<INPUT> inputs;
+        const auto add = [&inputs](DWORD key, DWORD flags) {
+            INPUT input{};
+            input.type = INPUT_KEYBOARD;
+            input.ki.wVk = static_cast<WORD>(key);
+            input.ki.dwFlags = flags;
+            inputs.push_back(input);
+        };
 
-        return SendInput(static_cast<UINT>(std::size(inputs)), inputs, sizeof(INPUT)) == std::size(inputs);
+        // Modifiers still held by the user would turn Win+Space into another shortcut.
+        for (const DWORD key : {kLeftControl, kRightControl, kLeftAlt, kLeftShift, kRightShift}) {
+            if (key_down_(key)) {
+                add(key, KEYEVENTF_KEYUP | (key == kRightControl ? KEYEVENTF_EXTENDEDKEY : 0));
+            }
+        }
+        add(VK_LWIN, 0);
+        add(VK_SPACE, 0);
+        add(VK_SPACE, KEYEVENTF_KEYUP);
+        add(VK_LWIN, KEYEVENTF_KEYUP);
+
+        const auto count = static_cast<UINT>(inputs.size());
+        return SendInput(count, inputs.data(), sizeof(INPUT)) == count;
     }
 
-    void SwitchNextLayout() {
-        const HWND window = GetForegroundWindow();
-        if (window == nullptr) {
+    void SwitchNextLayout(DWORD first_key, DWORD second_key, DWORD delay_ms) {
+        const HWND foreground = GetForegroundWindow();
+        if (foreground == nullptr) {
             logger_.Write(L"Layout switch skipped: no foreground window.");
             return;
         }
 
-        const DWORD thread_id = GetWindowThreadProcessId(window, nullptr);
-        if (thread_id == 0) {
-            logger_.Write(L"Layout switch skipped: foreground thread is unknown.");
-            return;
-        }
-
-        const HKL current = GetKeyboardLayout(thread_id);
+        const HWND window = FocusedWindow(foreground);
+        const HKL current = CurrentLayout(window);
         const auto layouts = LoadedLayouts();
         if (layouts.size() < 2) {
             logger_.Write(L"Layout switch skipped: fewer than two layouts are installed.");
@@ -496,46 +641,47 @@ private:
             : layouts[(std::distance(layouts.begin(), current_it) + 1) % layouts.size()];
 
         ++switch_count_;
-        const std::wstring sequence = first_key_.has_value() && swallowed_key_.has_value()
-            ? std::wstring(KeyName(*first_key_)) + L" -> " + KeyName(*swallowed_key_)
-            : std::wstring(ShortcutName(system_shortcut_.kind));
+        const std::wstring prefix = L"#" + std::to_wstring(switch_count_) + L" " +
+            KeyName(first_key) + L" -> " + KeyName(second_key) + L": " +
+            HklText(current) + L" -> " + HklText(target) + L" [" + WindowClass(window) +
+            L", " + std::to_wstring(delay_ms) + L" ms]";
 
         if (options_.dry_run) {
-            logger_.Write(
-                L"#" + std::to_wstring(switch_count_) + L" " + sequence + L": " +
-                HklText(current) + L" -> " + HklText(target) + L" (dry run)"
-            );
+            logger_.Write(prefix + L" (dry run)");
             return;
         }
 
-        if (RequestLayout(window, target)) {
-            logger_.Write(
-                L"#" + std::to_wstring(switch_count_) + L" " + sequence + L": " +
-                HklText(current) + L" -> " + HklText(target) + L" (direct request)"
-            );
+        // Posted, not sent: a busy application applies the request as soon as it
+        // gets to its queue instead of the request timing out.
+        if (PostMessageW(window, kInputLanguageChangeRequest, 0, reinterpret_cast<LPARAM>(target))) {
+            logger_.Write(prefix + L" (direct request)");
             return;
         }
 
+        const DWORD error = GetLastError();
         if (options_.allow_win_space_fallback && SendWinSpace()) {
             logger_.Write(
-                L"#" + std::to_wstring(switch_count_) + L" " + sequence +
-                L": direct request was rejected; used Win+Space fallback"
+                prefix + L": request failed with error " + std::to_wstring(error) +
+                L"; used Win+Space fallback"
             );
             return;
         }
 
-        logger_.Write(L"Layout switch failed: active window rejected the request.");
+        logger_.Write(prefix + L": layout switch failed with error " + std::to_wstring(error));
     }
 
     Options options_;
     Logger logger_;
     SystemShortcut system_shortcut_;
     HANDLE instance_mutex_ = nullptr;
-    HHOOK hook_ = nullptr;
-    std::vector<DWORD> down_;
-    std::optional<DWORD> first_key_;
-    std::optional<DWORD> swallowed_key_;
-    bool chord_active_ = false;
+    std::thread hook_thread_;
+    DWORD worker_thread_id_ = 0;
+    bool (*key_down_)(DWORD) = IsKeyDown;
+    void (*mask_windows_toggle_)() = SendMaskKey;
+    HHOOK mouse_hook_ = nullptr;
+    bool armed_ = false;
+    DWORD first_key_ = 0;
+    DWORD second_key_ = 0;
     unsigned long long switch_count_ = 0;
 };
 

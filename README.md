@@ -1,9 +1,9 @@
 # WinLayoutHotkeyHelper
 
 `WinLayoutHotkeyHelper` is a small native Win32 utility for reliable Windows
-input-language switching. It reacts when the second modifier key is pressed,
-instead of relying on Windows' inconsistent modifier-release handling during
-fast typing.
+input-language switching. It tracks the modifier-only shortcut itself and
+requests the layout change directly, instead of relying on Windows'
+inconsistent handling of that shortcut.
 
 The application has no network code, records no ordinary keystrokes, uses no
 third-party runtime, and builds into a single native `.exe`.
@@ -17,9 +17,10 @@ The reports point to timing around modifier-key release rather than to lost
 physical key events. `Win+Space` often remains reliable in the same setup.
 
 Microsoft has not published a dedicated KB article that confirms a root cause
-or a permanent fix. This helper is a local workaround: it handles the selected
-shortcut when the second modifier is pressed, before Windows processes the
-release sequence.
+or a permanent fix. This helper is a local workaround: it watches the selected
+shortcut on a dedicated high-priority thread, cancels the built-in toggle and
+switches the layout itself. Application shortcuts such as `Ctrl+Shift+V` and
+`Ctrl+Shift+Esc` keep working.
 
 - [Microsoft Q&A: Ctrl+Shift changes language once in 2–5 tries](https://learn.microsoft.com/en-us/answers/questions/4068319/ctrl-shift-changes-language-once-in-2-5-tries)
 - [Microsoft Tech Community: language switch hotkeys do not always work or work slowly](https://techcommunity.microsoft.com/discussions/windows11/windows-11-language-switch-hot-keys-dont-always-work-or-work-slowly-/4105408)
@@ -41,7 +42,8 @@ administrator privileges are required.
 
 On every startup, the helper reads the input-language shortcut selected in
 Windows from `HKCU\Keyboard Layout\Toggle\Language Hotkey`. If that value is
-absent, it falls back to the legacy `Hotkey` value.
+absent, it falls back to the legacy `Hotkey` value. If both are absent, the
+setting was never changed and the Windows default, `Left Alt+Shift`, is used.
 
 | Value | Windows shortcut detected | Helper behavior |
 | --- | --- | --- |
@@ -104,24 +106,27 @@ Use **Installed apps** in Windows Settings, or run:
 & "$env:LOCALAPPDATA\WinLayoutHotkeyHelper\uninstall.ps1"
 ```
 
-earlier versions, clears the installed-apps entry, and deletes only the exact
-installation directory after the uninstaller exits.
 The uninstaller removes the `Run` entry, removes legacy helper tasks from
-earlier versions, clears the installed-apps entry, and deletes only the exact
-installation directory after the uninstaller exits.
 earlier versions, clears the installed-apps entry, and deletes only the exact
 installation directory after the uninstaller exits.
 
 ## Runtime behavior
 
 1. Detect the configured `Ctrl+Shift` or `Left Alt+Shift` shortcut at startup.
-2. Wait for the selected modifier pair.
-3. On the second key-down event, request the next installed layout for the
-   foreground window through `WM_INPUTLANGCHANGEREQUEST`.
-4. Prevent the second modifier from reaching the Windows built-in handler, so
-   a second switch is not triggered on key release.
-5. Fall back to the native `Win+Space` mechanism if the foreground window
-   rejects the direct layout-change request.
+2. Watch for the selected modifier pair. No key is ever blocked.
+3. When the pair is pressed, send an unassigned key (`0xE8`) so that Windows
+   drops its own pending toggle.
+4. When one of the two modifiers is released and no other key, mouse button or
+   wheel was used in between, post `WM_INPUTLANGCHANGEREQUEST` with the next
+   installed layout to the window that has keyboard focus.
+5. Fall back to the native `Win+Space` mechanism if the request cannot be
+   posted.
+
+The keyboard hook runs on its own high-priority thread and does nothing but
+track the shortcut. Window queries and logging happen on another thread,
+so a loaded system does not make the hook miss the Windows time limit. The hook
+is reinstalled every 10 seconds because Windows removes a timed-out hook
+without notifying the application.
 
 The helper is single-instance. Runtime logs are written to
 `WinLayoutHotkeyHelper.log` in the installation directory.
@@ -130,10 +135,11 @@ The helper is single-instance. Runtime logs are written to
 
 - Windows cycles all installed layouts. Remove unused layouts in Windows if
   only two should be used.
-- While the helper is active, the selected bare system shortcut is reserved.
-  It can conflict with application shortcuts such as `Ctrl+Shift+C`.
-- A standard-user helper may need the `Win+Space` fallback for elevated
-  foreground applications.
+- The layout changes when the shortcut is released. A letter pressed while both
+  modifiers are still held makes it an application shortcut, and the layout
+  stays as it was.
+- A standard-user helper receives no keys while an elevated (administrator)
+  window has focus; the built-in Windows behavior applies there.
 
 ## License
 
